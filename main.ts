@@ -1,24 +1,25 @@
-// Rubik's Cube solver — entry for make.fun rubiks-cube-solver-01-run-20261206.
-// One Node 22 program (standard library only, no dependencies) that solves
-// every cube in a set of ten: it reads a 54-letter facelet string from
-// /input/<id>/cube.txt (Kociemba order U, R, F, D, L, B) and writes the
-// solving move sequence to /output/<id>/solution.txt.
-// The search is deterministic by construction: budgets count visited
-// nodes, never elapsed time, so repeated runs emit identical bytes.
-// Two optional arguments override the input/output roots for local tests;
-// the grader invokes the program with no arguments.
+// Rubik's Cube solver for make.fun rubiks-cube-solver-01-run-20261206.
+// Reads /input/<id>/cube.txt (54-letter facelet string, Kociemba order) for
+// i001..i010 and writes /output/<id>/solution.txt (space-separated moves).
+// Node 22, standard library only. Deterministic: search budgets are node
+// counts, never the clock. Optional argv[2]/argv[3] override input/output
+// roots for local testing; the grader passes no arguments.
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
 import { join } from "node:path";
 
+// Rubik's Cube solver — Kociemba two-phase with improvement search.
+// Plain JavaScript (Node 22, no dependencies). Deterministic: search budgets
+// are counted in nodes, never by the clock.
+//
+// Facelet order (Kociemba): U1..U9 R1..R9 F1..F9 D1..D9 L1..L9 B1..B9.
+// Corners: URF UFL ULB UBR DFR DLF DBL DRB (0..7)
+// Edges:   UR UF UL UB DR DF DL DB FR FL BL BR (0..11)
+// Moves:   face*3+power, faces U R F D L B (0..5), power 0=CW 1=half 2=CCW.
+
 "use strict";
 
-// Facelet layout follows Kociemba: U1..U9 R1..R9 F1..F9 D1..D9 L1..L9 B1..B9.
-// Corner order: URF UFL ULB UBR DFR DLF DBL DRB.
-// Edge order:   UR UF UL UB DR DF DL DB FR FL BL BR.
-// A move is face*3+power with faces U R F D L B and power 0/1/2 = CW/half/CCW.
-
-// ---------- cubie tables (facelet positions and colours) ----------
+// ---------- static definitions ----------
 
 const CORNER_FACELET = [
   [8, 9, 20],   // URF: U9 R1 F3
@@ -45,7 +46,7 @@ const EDGE_COLOR = [
   ["F", "R"], ["F", "L"], ["B", "L"], ["B", "R"],
 ];
 
-// The six quarter turns as cubie permutations (state reached from solved).
+// Basic cubie moves (state after applying the move to a solved cube).
 const BASIC_MOVES = [
   { cp: [3,0,1,2,4,5,6,7], co: [0,0,0,0,0,0,0,0], ep: [3,0,1,2,4,5,6,7,8,9,10,11], eo: [0,0,0,0,0,0,0,0,0,0,0,0] }, // U
   { cp: [4,1,2,0,7,5,6,3], co: [2,0,0,1,1,0,0,2], ep: [8,1,2,3,11,5,6,7,4,9,10,0], eo: [0,0,0,0,0,0,0,0,0,0,0,0] }, // R
@@ -70,7 +71,7 @@ function identityCubie() {
 function cloneCubie(c) {
   return { cp: c.cp.slice(), co: c.co.slice(), ep: c.ep.slice(), eo: c.eo.slice() };
 }
-// Apply move cubie m to state s in place.
+// Apply move m (a cubie) to state s, in place: result[i] uses s at m's indices.
 function applyMoveInPlace(s, m) {
   const cp = new Array(8), co = new Array(8), ep = new Array(12), eo = new Array(12);
   for (let i = 0; i < 8; i++) { const j = m.cp[i]; cp[i] = s.cp[j]; co[i] = (s.co[j] + m.co[i]) % 3; }
@@ -89,14 +90,14 @@ function inverseCubie(c) {
   return r;
 }
 
-// Expand the six basic turns into all 18 moves.
+// All 18 moves as cubies.
 const MOVES = [];
 for (let f = 0; f < 6; f++) {
   let cur = identityCubie();
   for (let p = 0; p < 3; p++) { applyMoveInPlace(cur, BASIC_MOVES[f]); MOVES.push(cloneCubie(cur)); }
 }
 
-// ---------- facelet <-> cubie conversion ----------
+// ---------- facelet conversion ----------
 
 function faceletToCubie(str) {
   const c = identityCubie();
@@ -145,7 +146,7 @@ function cubieToFacelet(c) {
 }
 const SOLVED_FACELET = "UUUUUUUUURRRRRRRRRFFFFFFFFFDDDDDDDDDLLLLLLLLLBBBBBBBBB";
 
-// ---------- Kociemba coordinates ----------
+// ---------- coordinates ----------
 
 const BINOM = [];
 for (let n = 0; n <= 12; n++) { BINOM.push(new Array(13).fill(0)); BINOM[n][0] = 1; for (let k = 1; k <= n; k++) BINOM[n][k] = BINOM[n-1][k-1] + BINOM[n-1][k]; }
@@ -165,6 +166,7 @@ function setFlip(c, f) {
   c.eo[11] = sum & 1;
 }
 function getSlice(c) {
+  // Kociemba ranking: 0 when slice edges (8..11) sit in slice positions 8..11.
   const pos = [];
   for (let i = 0; i < 12; i++) if (c.ep[i] >= 8) pos.push(i);
   return cnk(11 - pos[0], 4) + cnk(11 - pos[1], 3) + cnk(11 - pos[2], 2) + cnk(11 - pos[3], 1);
@@ -214,12 +216,13 @@ function setEdgePerm(c, r) {
   for (let i = 8; i < 12; i++) c.ep[i] = i;
 }
 
-// ---------- move tables and pruning tables, built once at startup ----------
+// ---------- move tables + pruning tables (built once) ----------
 
 const PHASE2_MOVES = [0, 1, 2, 9, 10, 11, 4, 13, 7, 16]; // U U2 U' D D2 D' R2 L2 F2 B2
 
 function buildMoveTable(size, setter, getter, moves) {
   const table = new Int32Array(size * moves.length);
+  const c = identityCubie();
   for (let v = 0; v < size; v++) {
     for (let mi = 0; mi < moves.length; mi++) {
       const cc = identityCubie(); setter(cc, v); applyMoveInPlace(cc, MOVES[moves[mi]]);
@@ -267,12 +270,12 @@ function initTables() {
   tablesReady = true;
 }
 
-// ---------- two-phase search with improvement ----------
+// ---------- search ----------
 
 function moveAllowed(face, lastFace) {
   if (lastFace < 0) return true;
   if (face === lastFace) return false;
-  if (face % 3 === lastFace % 3 && face < lastFace) return false;
+  if (face % 3 === lastFace % 3 && face < lastFace) return false; // canonical opposite-face order
   return true;
 }
 
@@ -353,6 +356,7 @@ function solveCubie(c, nodeBudget) {
   }
 
   if (best === null) {
+    // Fallback with no budget: shortest phase 1, then phase 2 IDA* to any depth.
     const big = { n: 0, limit: Infinity };
     let p1found = null;
     for (let d1 = lb1; d1 <= 12 && !p1found; d1++) {
@@ -367,7 +371,7 @@ function solveCubie(c, nodeBudget) {
 }
 
 function invertSolution(moves) {
-  const INV_POWER = [2, 1, 0];
+  const INV_POWER = [2, 1, 0]; // CW->CCW, half->half, CCW->CW
   return moves.slice().reverse().map((m) => {
     const face = (m / 3) | 0, power = m % 3;
     return face * 3 + INV_POWER[power];
@@ -387,7 +391,7 @@ function movesToString(moves) {
   return moves.map((m) => MOVE_TOKENS[m]).join(" ");
 }
 
-// ---------- entry point: solve i001..i010 ----------
+// ---------- entry point ----------
 
 const NODE_BUDGET = 5000000;
 const inputRoot = process.argv[2] ?? "/input";
